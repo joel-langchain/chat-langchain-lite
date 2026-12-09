@@ -59,9 +59,11 @@ from fasthtml.common import (
 from langgraph_sdk import get_client
 from langsmith import Client
 from langsmith.schemas import FeedbackConfig
+from langsmith.utils import get_tracer_project
 from starlette.responses import PlainTextResponse, RedirectResponse
 
 from context import CONTEXT_HUB_REPO
+from web import ls_runs
 
 load_dotenv(override=True)
 
@@ -969,7 +971,7 @@ async def view_trace(run_id: str):
 
     def _read_url() -> str | None:
         try:
-            return _ls().read_run(run_id).url
+            return ls_runs.run_url(_ls(), run_id, project_name=get_tracer_project())
         except Exception:
             return None
 
