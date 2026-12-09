@@ -6,6 +6,8 @@ is async only, takes project IDs, looks back one day unless told otherwise, and
 returns only the fields you select. ``list_runs`` and ``read_run`` here keep the
 old call shape and return ``langsmith.schemas.Run`` objects, so callers change
 one line. ``run_url`` replaces ``read_run(...).url`` and ``get_run_url``.
+``queue_runs`` and ``add_runs_to_queue`` replace ``list_runs_from_annotation_queue``
+and ``add_runs_to_annotation_queue``, which go at the same time.
 
 Differences from the old methods:
 - The server caps a query at 401 days, so the default window is the last 400 days
@@ -15,7 +17,8 @@ Differences from the old methods:
 - ``load_child_runs`` is not supported; query by ``trace_id`` instead.
 - Token counts are None, not 0, for runs with no usage or not yet ingested.
 
-Needs langsmith 0.9.2 or later; ``run_url`` needs 0.10.10 or later.
+Needs langsmith 0.9.2 or later; ``run_url`` needs 0.10.10 or later, and the
+annotation queue helpers 0.10.13 or later.
 """
 
 from __future__ import annotations
@@ -289,3 +292,76 @@ def project_id_for_agent(client: Client, agent_id: str, environment: str = "loca
     ``LANGSMITH_AGENT_ENVIRONMENT``), for apps that trace by address, not by name."""
     response = _call(client.sessions.resolve(kind="AGENT", id=agent_id, environment=environment.upper()))
     return str(response.session_id)
+
+
+# --- Annotation queues ---------------------------------------------------------
+
+
+def queue_items(client: Client, queue_id: ID) -> list[Any]:
+    """Every RUN item in an annotation queue, open and completed, oldest first.
+
+    Items carry ``run_id``, ``project_id``, ``start_time`` and review state, not
+    the run itself.
+    """
+    items: list[Any] = []
+    for status in ("open", "archived"):
+        pages = client.annotation_queues.items.list(
+            str(queue_id), status=status, item_type="RUN", page_size=PAGE_SIZE
+        ).__aiter__()
+        while True:
+            try:
+                items.append(_call(pages.__anext__()))
+            except StopAsyncIteration:
+                break
+    return items
+
+
+def queue_runs(client: Client, queue_id: ID, *, select: Optional[Sequence[str]] = None) -> list[schemas.Run]:
+    """Drop-in for ``list(client.list_runs_from_annotation_queue(queue_id))``.
+
+    Runs are read from their projects in queue order; a run that has aged out of
+    retention is left out.
+    """
+    items = [i for i in queue_items(client, queue_id) if i.run_id]
+    by_project: dict[str, list[str]] = {}
+    for item in items:
+        by_project.setdefault(str(item.project_id), []).append(str(item.run_id))
+    found: dict[str, schemas.Run] = {}
+    for pid, ids in by_project.items():
+        for start in range(0, len(ids), PAGE_SIZE):
+            for run in list_runs(client, project_id=pid, run_ids=ids[start:start + PAGE_SIZE], select=select):
+                found[str(run.id)] = run
+    return [found[str(i.run_id)] for i in items if str(i.run_id) in found]
+
+
+def add_runs_to_queue(
+    client: Client,
+    queue_id: ID,
+    run_ids: Optional[Sequence[ID]] = None,
+    *,
+    runs: Optional[Sequence[Any]] = None,
+) -> None:
+    """Drop-in for ``client.add_runs_to_annotation_queue``.
+
+    ``runs`` takes ``schemas.Run`` objects or the old run-key dicts
+    (``run_id`` with ``session_id`` or ``project_id`` and ``start_time``); the
+    project and start time make the add a direct lookup.
+    """
+    if (run_ids is None) == (runs is None):
+        raise ValueError("Give exactly one of run_ids or runs.")
+    items: list[dict[str, Any]] = []
+    for run_id in run_ids or []:
+        items.append({"item_type": "RUN", "run_id": str(run_id)})
+    for run in runs or []:
+        key = run if isinstance(run, dict) else {
+            "run_id": run.id, "session_id": run.session_id, "start_time": run.start_time,
+        }
+        item: dict[str, Any] = {"item_type": "RUN", "run_id": str(key["run_id"])}
+        project = key.get("project_id") or key.get("session_id")
+        if project:
+            item["project_id"] = str(project)
+        if key.get("start_time"):
+            item["start_time"] = key["start_time"]
+        items.append(item)
+    for start in range(0, len(items), PAGE_SIZE):
+        _call(client.annotation_queues.items.create(str(queue_id), items=items[start:start + PAGE_SIZE]))
