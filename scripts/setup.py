@@ -188,6 +188,27 @@ def get_project_id(ls_client, project_name: str) -> str:
     return str(project.id)
 
 
+def _list_rules(api_key: str, **params) -> list | None:
+    """Rules from GET /api/v2/runs/rules (v1 listing is deprecated), 20 per page by cursor.
+
+    None if a page fails.
+    """
+    out = []
+    while True:
+        resp = requests.get(
+            "https://api.smith.langchain.com/api/v2/runs/rules",
+            headers=_ls_headers(api_key),
+            params=params,
+        )
+        if resp.status_code != 200:
+            return None
+        page = resp.json()
+        out += page["items"]
+        if not page.get("next_cursor"):
+            return out
+        params["cursor"] = page["next_cursor"]
+
+
 def delete_existing_evaluators(api_key: str) -> None:
     """Remove any existing chat-lc-lite-demo evaluators to avoid duplicates.
 
@@ -197,12 +218,9 @@ def delete_existing_evaluators(api_key: str) -> None:
     our_keys = {ev["feedback_key"] for ev in EVALUATORS}
 
     # 1. Delete run rules first
-    resp = requests.get(
-        "https://api.smith.langchain.com/api/v1/runs/rules",
-        headers=_ls_headers(api_key),
-    )
-    if resp.status_code == 200:
-        for rule in resp.json():
+    rules = _list_rules(api_key)
+    if rules is not None:
+        for rule in rules:
             name = rule.get("display_name", "")
             if name in our_keys or name.startswith("chat-lc-lite-demo-"):
                 requests.delete(

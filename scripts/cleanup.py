@@ -112,6 +112,27 @@ def delete_ci_experiments() -> None:
 
 # ── 3. Delete Engine-added online evaluators ───────────────────────────────────
 
+def _list_rules(api_key: str, **params) -> list | None:
+    """Rules from GET /api/v2/runs/rules (v1 listing is deprecated), 20 per page by cursor.
+
+    None if a page fails.
+    """
+    out = []
+    while True:
+        resp = requests.get(
+            "https://api.smith.langchain.com/api/v2/runs/rules",
+            headers={"x-api-key": api_key},
+            params=params,
+        )
+        if resp.status_code != 200:
+            return None
+        page = resp.json()
+        out += page["items"]
+        if not page.get("next_cursor"):
+            return out
+        params["cursor"] = page["next_cursor"]
+
+
 def delete_engine_evaluators(api_key: str) -> None:
     """Delete only the online evaluators Engine added — leave our setup.py ones intact.
 
@@ -141,18 +162,15 @@ def delete_engine_evaluators(api_key: str) -> None:
         return
     project_id = str(project.id)
 
-    resp = requests.get(
-        "https://api.smith.langchain.com/api/v1/runs/rules",
-        headers={"x-api-key": api_key},
-    )
-    if resp.status_code != 200:
-        print(f"  Could not list run rules ({resp.status_code}). Skipping.")
+    rules = _list_rules(api_key, project_id=project_id)
+    if rules is None:
+        print("  Could not list run rules. Skipping.")
         return
 
     deleted = 0
-    for rule in resp.json():
+    for rule in rules:
         # Only consider rules tied to our project
-        if rule.get("session_id") != project_id:
+        if rule.get("project_id") != project_id:
             continue
         if rule["id"] not in our_rule_ids:
             r = requests.delete(
